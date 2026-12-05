@@ -1,0 +1,467 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Junctek BLE Monitor</title>
+<link rel="manifest" href="manifest.webmanifest">
+<meta name="theme-color" content="#1e293b">
+<link rel="icon" type="image/png" href="icons/icon-192.png">
+<style>
+  :root { color-scheme: light dark; --gap: 12px; --muted: #888; --accent: #2b7de9; --bad: #d33; --ok: #2a9d4b; }
+  * { box-sizing: border-box; }
+  body { font: 15px/1.4 system-ui, sans-serif; margin: 0; padding: 16px; max-width: 900px; margin-inline: auto; }
+  h1 { font-size: 1.2rem; margin: 0 0 var(--gap); }
+  .bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: var(--gap); }
+  button { font: inherit; padding: 6px 14px; border-radius: 6px; border: 1px solid var(--muted); cursor: pointer; background: transparent; color: inherit; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button:disabled { opacity: .4; cursor: default; }
+  #status { color: var(--muted); }
+  #status.ok { color: var(--ok); } #status.err { color: var(--bad); }
+  .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: var(--gap); margin-bottom: var(--gap); }
+  .tile { border: 1px solid color-mix(in srgb, currentColor 20%, transparent); border-radius: 10px; padding: 10px 12px; }
+  .tile .l { color: var(--muted); font-size: .8rem; }
+  .tile .v { font-size: 1.6rem; font-variant-numeric: tabular-nums; }
+  .tile .u { font-size: .9rem; color: var(--muted); margin-left: 3px; }
+  table { border-collapse: collapse; width: 100%; margin-bottom: var(--gap); }
+  td { padding: 4px 8px; border-bottom: 1px solid color-mix(in srgb, currentColor 12%, transparent); }
+  td:last-child { text-align: right; font-variant-numeric: tabular-nums; }
+  details { margin-bottom: var(--gap); }
+  summary { cursor: pointer; color: var(--muted); }
+  pre { max-height: 240px; overflow: auto; font-size: .8rem; margin: 6px 0 0; padding: 8px; border-radius: 6px; background: color-mix(in srgb, currentColor 7%, transparent); }
+  .warn { color: var(--bad); }
+</style>
+</head>
+<body>
+<h1>Junctek battery monitor (Web Bluetooth)</h1>
+
+<div class="bar">
+  <button id="connect" class="primary">Connect</button>
+  <button id="refresh" disabled>Request all values</button>
+  <button id="disconnect" disabled>Disconnect</button>
+  <button id="forget" title="Forget the saved device">Forget device</button>
+  <button id="copy" disabled>Copy JSON</button>
+  <span id="status">Not connected</span>
+</div>
+<p id="unsupported" class="warn" hidden>Web Bluetooth is not available. Use Microsoft Edge or Chrome, and open this file via file:// or http://localhost.</p>
+
+<div class="tiles" id="tiles"></div>
+<table id="table"></table>
+
+<section id="fieldsBox" hidden>
+  <h2 style="font-size:1rem;margin:0 0 6px">Raw fields <span style="color:var(--muted);font-weight:normal">(ASCII protocol, one table per record type)</span></h2>
+  <p style="color:var(--muted);margin:0 0 8px">Meanings are unknown. Names ending in <b>?</b> are guesses. Edit the label and divisor to match the device display; they are remembered in this browser.</p>
+  <div id="fieldGroups"></div>
+</section>
+
+<details>
+  <summary>Device settings (protection thresholds)</summary>
+  <table id="settings"></table>
+</details>
+<details>
+  <summary>Raw log</summary>
+  <pre id="log"></pre>
+</details>
+
+<script>
+// ---------------------------------------------------------------- protocol
+const SERVICE = '0000fff0-0000-1000-8000-00805f9b34fb';
+const CHAR_NOTIFY = '0000fff1-0000-1000-8000-00805f9b34fb'; // owns CCCD handle 0x22
+const CHAR_WRITE  = '0000fff2-0000-1000-8000-00805f9b34fb'; // handle 0x25
+const TRIGGER = Uint8Array.from([0xbb, 0x9a, 0xa9, 0x0c, 0xee]);
+
+// id -> [name, scale function(rawDigits:number) -> value, group]
+const PARAMS = {
+  b0: ['Battery capacity (Ah)', x => x / 10,       'settings'],
+  b1: ['Over-temp protection (C)', x => x - 100,   'settings'],
+  b7: ['Relay mode',  x => (x > 0 ? 'N/C' : 'N/O'), 'settings'],
+  c0: ['Volts',       x => x / 100,   'live'],
+  c1: ['Amps',        x => x / 100,   'live'],
+  c2: ['Protection delay (s)',    x => x, 'settings'],
+  c3: ['Protection recovery (s)', x => x, 'settings'],
+  c5: ['Over-voltage protection (V)',  x => x / 100, 'settings'],
+  c6: ['Under-voltage protection (V)', x => x / 100, 'settings'],
+  c7: ['Over-current protection (A)',  x => x / 100, 'settings'],
+  c8: ['Over-current charge protection (A)', x => x / 100, 'settings'],
+  c9: ['Over-power protection (W)',    x => x / 100, 'settings'],
+  // NOTE: inverted on purpose, mirrors junctek.pl (README says 1=on)
+  d0: ['Relay state', x => (x > 0 ? 'off' : 'on'), 'live'],
+  d1: ['Charge state', x => (x > 0 ? 'Charging' : 'Discharging'), 'live'],
+  d2: ['Ah remaining', x => x / 1000,   'live'],
+  d3: ['kWh discharged', x => x / 100000, 'live'],
+  d4: ['kWh charged',    x => x / 100000, 'live'],
+  d5: ['Total run time', x => fmtSecs(x),      'live'],
+  d6: ['Time remaining', x => fmtSecs(x * 60), 'live'],
+  d7: ['Impedance',      x => x / 100, 'live'],
+  d8: ['Watts',          x => x / 100, 'live'],
+  d9: ['Temperature (C)', x => x - 100, 'live'],
+  e3: ['Under-temp protection (C)', x => x - 100, 'settings'],
+};
+
+function fmtSecs(s) {
+  const p = n => String(Math.floor(n)).padStart(2, '0');
+  return `${p(s / 3600)}:${p((s % 3600) / 60)}:${p(s % 60)}`;
+}
+
+// Checksum: last byte before 0xee, stored as BCD; equals sum of all earlier
+// bytes (including 0xbb) modulo 100.
+function checksumOk(bytes) {
+  if (bytes.length < 3 || bytes[bytes.length - 1] !== 0xee) return false;
+  const cs = bytes[bytes.length - 2];
+  let sum = 0;
+  for (let i = 0; i < bytes.length - 2; i++) sum += bytes[i];
+  const hex = cs.toString(16).padStart(2, '0');
+  return /^\d\d$/.test(hex) && parseInt(hex, 10) === sum % 100;
+}
+
+// Returns [{id, raw}] for one notification, or null on checksum failure.
+function parsePacket(bytes) {
+  if (!checksumOk(bytes)) return null;
+  const out = [];
+  let digits = '';
+  for (const b of bytes) {
+    const h = b.toString(16).padStart(2, '0');
+    if (h === 'ee') continue;
+    if (h === 'bb') { digits = ''; continue; }
+    if (/^\d\d$/.test(h)) { digits += h; continue; }
+    out.push({ id: h, raw: digits === '' ? 0 : parseInt(digits, 10) });
+    digits = '';
+  }
+  return out;
+}
+
+// Raw values are kept as-is; sign and SoC are derived at display time so the
+// order in which the device sends values doesn't matter.
+function derive(rawStore) {
+  const v = {};
+  for (const [id, raw] of Object.entries(rawStore)) {
+    const p = PARAMS[id];
+    if (p) v[id] = p[1](raw);
+  }
+  const discharging = v.d1 === 'Discharging';
+  if (typeof v.c1 === 'number' && discharging) v.c1 = -v.c1;
+  if (typeof v.d8 === 'number' && discharging) v.d8 = -v.d8;
+  if (v.b0 && typeof v.d2 === 'number') v.soc = (v.d2 / v.b0) * 100;
+  return v;
+}
+
+// ---------------------------------------------------------------- UI / BLE
+const $ = id => document.getElementById(id);
+const rawStore = {};
+let device, writeChar, notifyChar;
+
+function setStatus(msg, cls = '') { const s = $('status'); s.textContent = msg; s.className = cls; }
+function log(msg) {
+  const el = $('log');
+  el.textContent += msg + '\n';
+  if (el.textContent.length > 20000) el.textContent = el.textContent.slice(-10000);
+  el.scrollTop = el.scrollHeight;
+}
+const fmt = x => (typeof x === 'number' ? (Number.isInteger(x) ? x : +x.toFixed(3)) : x);
+
+function render() {
+  const v = derive(rawStore);
+  const tile = (label, val, unit) =>
+    `<div class="tile"><div class="l">${label}</div><div class="v">${val === undefined ? '–' : fmt(val)}<span class="u">${val === undefined ? '' : unit}</span></div></div>`;
+  $('tiles').innerHTML =
+    tile('State of charge', v.soc === undefined ? undefined : +v.soc.toFixed(1), '%') +
+    tile('Voltage', v.c0, 'V') + tile('Current', v.c1, 'A') + tile('Power', v.d8, 'W') +
+    tile('Temperature', v.d9, '°C') + tile('Ah remaining', v.d2, 'Ah');
+
+  const rows = [], settings = [];
+  for (const [id, [name, , group]] of Object.entries(PARAMS)) {
+    if (v[id] === undefined) continue;
+    (group === 'settings' ? settings : rows).push(`<tr><td>${name}</td><td>${fmt(v[id])}</td></tr>`);
+  }
+  $('table').innerHTML = rows.join('');
+  $('settings').innerHTML = settings.join('');
+}
+
+function onNotify(ev) {
+  const dv = ev.target.value;
+  const bytes = new Uint8Array(dv.buffer, dv.byteOffset, dv.byteLength);
+  const hex = [...bytes].map(b => b.toString(16).padStart(2, '0')).join(' ');
+  const recs = parsePacket(bytes);
+  if (!recs) { log(`(c/s failure) ${hex}`); return; }
+  log(hex);
+  for (const { id, raw } of recs) if (PARAMS[id]) rawStore[id] = raw;
+  render();
+}
+
+const dumpBytes = dv => {
+  const b = new Uint8Array(dv.buffer, dv.byteOffset, dv.byteLength);
+  const hex = [...b].map(x => x.toString(16).padStart(2, '0')).join(' ');
+  const asc = [...b].map(x => (x >= 32 && x < 127 ? String.fromCharCode(x) : '.')).join('');
+  return `${hex}  |${asc}|`;
+};
+
+// ---- ASCII protocol: lines like ":A=2755,956,0,...,\r\n". The device interleaves
+// record types: :A= (~1 s, live readings) and :C= (~12 s, counters).
+// Each record type has its own table and field mapping.
+const DEFAULT_MAPS = {   // [label, divisor]; "?" = unverified guess
+  A: [
+    ['Voltage (V)', 100], ['Current (A)', 1000],
+    ['Charge state (1=charging, 0=discharging)', 1], ['Time to full/empty (min)', 1],
+    ['State of charge (Ah)', 1000], ['Capacity (Ah)', 10],
+    ['Field 7', 1], ['Field 8', 1], ['Field 9', 1],
+  ],
+  C: [  // hypothesis: energy counters in Wh (see analysis); not verified
+    ['Charged total? (kWh)', 1000], ['Discharged total? (kWh)', 1000],
+    ['Field 3', 1], ['Field 4', 1], ['Field 5', 1], ['Field 6', 1], ['Field 7', 1], ['Field 8', 1],
+    ['Counter? (kWh)', 1000],
+  ],
+};
+const MAP_KEY = 'junctekMaps';
+let asciiBuf = '', fieldMaps = loadMaps();
+const groups = {};   // prefix -> {table, count}
+
+function loadMaps() {
+  try {
+    const m = JSON.parse(localStorage.getItem(MAP_KEY));
+    if (m) return m;
+    const old = JSON.parse(localStorage.getItem('junctekMap'));  // pre-:C single map was :A's
+    return old ? { A: old } : {};
+  } catch { return {}; }
+}
+function saveMaps() {
+  try { localStorage.setItem(MAP_KEY, JSON.stringify(fieldMaps)); } catch {}
+}
+const mapFor = (p, i) =>
+  (fieldMaps[p] && fieldMaps[p][i]) || (DEFAULT_MAPS[p] && DEFAULT_MAPS[p][i]) || [`Field ${i + 1}`, 1];
+
+function onAscii(dv) {
+  asciiBuf += new TextDecoder().decode(dv);
+  let nl;
+  while ((nl = asciiBuf.indexOf('\n')) >= 0) {
+    const line = asciiBuf.slice(0, nl).trim();
+    asciiBuf = asciiBuf.slice(nl + 1);
+    const m = /^:(\w+)=(.*)$/.exec(line);
+    if (!m) continue;
+    const fields = m[2].split(',').filter(s => s !== '').map(Number);
+    showFields(m[1], fields);
+  }
+  if (asciiBuf.length > 500) asciiBuf = '';
+}
+
+// Summary tiles from :A= only: 1=volts, 2=amps, 3=charge flag,
+// 4=minutes to full/empty, 5=Ah remaining, 6=capacity Ah.
+function renderAsciiTiles(f) {
+  if (f.length < 6) return;
+  const val = i => f[i] / (mapFor('A', i)[1] || 1);
+  const charging = f[2] === 1;
+  const volts = val(0), amps = (charging ? 1 : -1) * val(1);
+  const ah = val(4), cap = val(5), mins = f[3];
+  const soc = cap > 0 ? (ah / cap) * 100 : undefined;
+  const tile = (label, v, unit) =>
+    `<div class="tile"><div class="l">${label}</div><div class="v">${v === undefined ? '–' : v}<span class="u">${v === undefined ? '' : unit}</span></div></div>`;
+  $('tiles').innerHTML =
+    tile('State of charge', soc === undefined ? undefined : soc.toFixed(1), '%') +
+    tile('Voltage', volts.toFixed(2), 'V') +
+    tile(charging ? 'Current (charging)' : 'Current (discharging)', amps.toFixed(3), 'A') +
+    tile('Power', (volts * amps).toFixed(1), 'W') +
+    tile('Remaining', ah.toFixed(2), `/ ${cap} Ah`) +
+    tile(charging ? 'Time to full' : 'Time to empty', `${Math.floor(mins / 60)}h ${String(mins % 60).padStart(2, '0')}m`, '');
+}
+
+function buildGroup(prefix, n) {
+  let g = groups[prefix];
+  if (!g) {
+    const wrap = document.createElement('div');
+    wrap.innerHTML = `<h3 style="font-size:.95rem;margin:10px 0 4px"><code>:${prefix}=</code></h3><table></table>`;
+    $('fieldGroups').appendChild(wrap);
+    g = groups[prefix] = { table: wrap.querySelector('table'), count: -1 };
+    $('fieldsBox').hidden = false;
+  }
+  if (g.count === n) return g;
+  g.count = n;
+  g.table.innerHTML = Array.from({ length: n }, (_, i) =>
+    `<tr><td>#${i + 1}</td><td class="raw"></td>` +
+    `<td><input data-i="${i}" data-k="0" size="22"></td>` +
+    `<td>÷ <input data-i="${i}" data-k="1" size="6" inputmode="decimal"></td>` +
+    `<td class="val"></td></tr>`).join('');
+  g.table.querySelectorAll('input').forEach(inp => {
+    const i = +inp.dataset.i, k = +inp.dataset.k;
+    inp.value = mapFor(prefix, i)[k];
+    inp.oninput = () => {
+      const cur = [...mapFor(prefix, i)];
+      cur[k] = k === 1 ? (parseFloat(inp.value) || 1) : inp.value;
+      (fieldMaps[prefix] = fieldMaps[prefix] || {})[i] = cur;
+      saveMaps();
+    };
+  });
+  return g;
+}
+
+function showFields(prefix, fields) {
+  const t = buildGroup(prefix, fields.length).table;
+  if (prefix === 'A') renderAsciiTiles(fields);
+  fields.forEach((raw, i) => {
+    const r = t.rows[i], div = mapFor(prefix, i)[1] || 1;
+    r.querySelector('.raw').textContent = raw;
+    const v = +(raw / div).toFixed(4);
+    let shown = v;
+    if (prefix === 'A' && i === 2 && div === 1) shown = v === 1 ? 'Charging' : v === 0 ? 'Discharging' : v;
+    if (prefix === 'A' && i === 3 && div === 1) shown = `${v} min (${Math.floor(v / 60)}h ${String(v % 60).padStart(2, '0')}m)`;
+    r.querySelector('.val').textContent = shown;
+  });
+}
+
+// Read every readable characteristic once and subscribe to every
+// notify/indicate one, logging raw bytes. Used to reverse-engineer a protocol.
+function onExploreNotify(ev) {
+  log(`NOTIFY ${ev.target.uuid.slice(0, 8)}: ${dumpBytes(ev.target.value)}`);
+  onAscii(ev.target.value);
+}
+
+async function explore(chars) {
+  for (const c of chars) {
+    const id = c.uuid.slice(0, 8);
+    if (c.properties.read) {
+      try { log(`READ ${id}: ${dumpBytes(await c.readValue())}`); }
+      catch (e) { log(`READ ${id} failed: ${e.message}`); }
+    }
+    if (c.properties.notify || c.properties.indicate) {
+      c.addEventListener('characteristicvaluechanged', onExploreNotify); // named: no duplicates on reconnect
+      try { await c.startNotifications(); log(`subscribed ${id}`); }
+      catch (e) { log(`subscribe ${id} failed: ${e.message}`); }
+    }
+  }
+}
+
+// 16-bit UUID ranges commonly used for vendor-specific BLE services.
+function candidateServices() {
+  const u = n => `0000${n.toString(16).padStart(4, '0')}-0000-1000-8000-00805f9b34fb`;
+  const list = [];
+  for (let n = 0xfe00; n <= 0xffff; n++) list.push(u(n));
+  for (let n = 0xae00; n <= 0xaeff; n++) list.push(u(n));
+  for (const n of [0x18f0, 0x1800, 0x1801, 0x180a, 0xa000, 0xb000]) list.push(u(n));
+  list.push('4fafc201-1fb5-459e-8fcc-c5c9c331914b'); // KMF532002 (ESP32 default UUID)
+  return list;
+}
+
+async function write(char, data) {
+  return char.writeValueWithResponse ? char.writeValueWithResponse(data) : char.writeValue(data);
+}
+
+async function requestAll() { await write(writeChar, TRIGGER); }
+
+const ID_KEY = 'junctekDeviceId';
+
+// `known`: a previously authorised device (auto-connect / reconnect), which
+// skips the chooser. Without it the browser's device chooser is shown.
+async function connect(known) {
+  try {
+    if (known instanceof BluetoothDevice) device = known;
+    else if (device) { /* reconnect to the device chosen earlier this session */ }
+    else {
+      setStatus('Choose device…');
+      device = await navigator.bluetooth.requestDevice({
+        acceptAllDevices: true,
+        optionalServices: candidateServices(),
+      });
+    }
+    try { localStorage.setItem(ID_KEY, device.id); } catch {}
+    device.addEventListener('gattserverdisconnected', onDisconnected);
+    log(`Device: ${device.name || '(no name)'} ${device.id}`);
+    setStatus(`Connecting to ${device.name || device.id}…`);
+    const server = await device.gatt.connect();
+
+    // Services must be declared up front; discover which ones the device has
+    // and look for the fff1 (notify) / fff2 (write) characteristics in any.
+    const services = await server.getPrimaryServices();
+    writeChar = notifyChar = null;
+    const allChars = [];
+    for (const svc of services) {
+      const chars = await svc.getCharacteristics();
+      log(`Service ${svc.uuid}`);
+      for (const c of chars) {
+        const p = c.properties;
+        const props = ['read', 'write', 'writeWithoutResponse', 'notify', 'indicate'].filter(k => p[k]).join(',');
+        log(`  char ${c.uuid} [${props}]`);
+        allChars.push(c);
+        if (c.uuid === CHAR_WRITE) writeChar = c;
+        if (c.uuid === CHAR_NOTIFY) notifyChar = c;
+      }
+    }
+
+    if (!writeChar || !notifyChar) {
+      // Unknown protocol (e.g. ESP32-based module): dump everything raw.
+      await explore(allChars);
+      setStatus(`Explore mode: ${device.name || device.id} (protocol unknown, see Raw log)`, 'ok');
+      $('connect').disabled = true;
+      $('disconnect').disabled = false;
+      return;
+    }
+    notifyChar.addEventListener('characteristicvaluechanged', onNotify);
+
+    // Same order as junctek.pl: ask for a full dump, then start the stream.
+    await requestAll();
+    await notifyChar.startNotifications();
+
+    setStatus(`Connected: ${device.name || device.id}`, 'ok');
+    $('connect').disabled = true;
+    $('refresh').disabled = $('disconnect').disabled = $('copy').disabled = false;
+  } catch (e) {
+    setStatus(e.name === 'NotFoundError' ? 'Cancelled' : `Error: ${e.message}`, 'err');
+    log(String(e));
+  }
+}
+
+// On page open: reconnect to the saved device without the chooser. Needs
+// navigator.bluetooth.getDevices() and a device already authorised for this
+// page's origin; otherwise silently falls back to the Connect button.
+async function autoConnect() {
+  let id = null;
+  try { id = localStorage.getItem(ID_KEY); } catch {}
+  if (!id || !navigator.bluetooth) return;
+  if (!navigator.bluetooth.getDevices) {
+    setStatus('Auto-connect unavailable in this browser; click Connect');
+    return;
+  }
+  try {
+    const d = (await navigator.bluetooth.getDevices()).find(x => x.id === id);
+    if (!d) { setStatus('Saved device not authorised; click Connect'); return; }
+    setStatus(`Auto-connecting to ${d.name || id}…`);
+    await connect(d);
+  } catch (e) {
+    setStatus(`Auto-connect failed: ${e.message}`, 'err');
+  }
+}
+
+function onDisconnected() {
+  setStatus('Disconnected', 'err');
+  $('connect').disabled = false;
+  $('refresh').disabled = $('disconnect').disabled = true;
+}
+
+if (typeof document !== 'undefined' && document.getElementById('connect')) {
+  if (!navigator.bluetooth) { $('unsupported').hidden = false; $('connect').disabled = true; }
+  $('connect').onclick = () => connect();
+  $('forget').onclick = async () => {
+    try { localStorage.removeItem(ID_KEY); } catch {}
+    if (device) {
+      if (device.gatt.connected) device.gatt.disconnect();
+      try { await device.forget(); } catch {}
+    }
+    device = null;
+    $('connect').disabled = false;
+    setStatus('Device forgotten. Click Connect to choose one.');
+  };
+  // PWA: offline cache. Service workers need https:// or http://localhost.
+  if ('serviceWorker' in navigator && location.protocol !== 'file:') {
+    navigator.serviceWorker.register('sw.js').catch(e => log(`SW registration failed: ${e.message}`));
+  }
+  autoConnect();
+  $('disconnect').onclick = () => device && device.gatt.connected && device.gatt.disconnect();
+  $('refresh').onclick = () => requestAll().catch(e => setStatus(`Error: ${e.message}`, 'err'));
+  $('copy').onclick = async () => {
+    const v = derive(rawStore), out = {};
+    for (const [id, val] of Object.entries(v)) out[PARAMS[id] ? PARAMS[id][0] : 'State of charge (%)'] = val;
+    await navigator.clipboard.writeText(JSON.stringify(out, null, 2));
+    setStatus('Copied JSON', 'ok');
+  };
+  render();
+}
+</script>
+</body>
+</html>
